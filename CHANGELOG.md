@@ -10,6 +10,8 @@ New features and improvements:
   When changed to `True`, both `.area` and `.length` attributes will automatically use
   geodesic computation when needed. In GeoPandas 2.0, geodesic calculations will 
   be enabled by default (#3615).
+- Added `on_attribute` to `sjoin_nearest` to restrict the nearest-neighbor search
+  to rows with matching attribute values (#3327).
 
 ## Version 1.2.1 (December 2, 2026)
 

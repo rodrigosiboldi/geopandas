@@ -524,50 +524,62 @@ def _nearest_query(
     exclusive: bool,
     on_attribute: list | None = None,
 ):
-    # use the opposite of the join direction for the index
-    use_left_as_sindex = how == "right"
-    if use_left_as_sindex:
-        sindex = left_df.sindex
-        query = right_df.geometry
-    else:
-        sindex = right_df.sindex
-        query = left_df.geometry
-    if sindex:
-        res = sindex.nearest(
-            query,
+    def query(left, right):
+        tree, geometries = (left, right) if how == "right" else (right, left)
+        if not tree.sindex:
+            empty = np.empty(0, dtype=np.intp)
+            return (empty, empty), np.empty(0) if return_distance else None
+
+        result = tree.sindex.nearest(
+            geometries,
             return_all=True,
             max_distance=max_distance,
             return_distance=return_distance,
             exclusive=exclusive,
         )
-        if return_distance:
-            (input_idx, tree_idx), distances = res
-        else:
-            (input_idx, tree_idx) = res
-            distances = None
-        if use_left_as_sindex:
-            l_idx, r_idx = tree_idx, input_idx
-            sort_order = np.argsort(l_idx, kind="stable")
-            l_idx, r_idx = l_idx[sort_order], r_idx[sort_order]
-            if distances is not None:
-                distances = distances[sort_order]
-        else:
-            l_idx, r_idx = input_idx, tree_idx
-    else:
-        # when sindex is empty / has no valid geometries
-        l_idx, r_idx = np.array([], dtype=np.intp), np.array([], dtype=np.intp)
-        if return_distance:
-            distances = np.array([], dtype=np.float64)
-        else:
-            distances = None
+        indices, distances = result if return_distance else (result, None)
+        input_idx, tree_idx = indices
+        if how == "right":
+            return (tree_idx, input_idx), distances
+        return (input_idx, tree_idx), distances
 
+    left = left_df.geometry.array
+    right = right_df.geometry.array
     if on_attribute:
-        for attr in on_attribute:
-            (l_idx, r_idx), shared_attribute_rows = _filter_shared_attribute(
-                left_df, right_df, l_idx, r_idx, attr
-            )
-            distances = distances[shared_attribute_rows]
+        # Restrict the search before finding neighbors. A closer geometry
+        # in a different group must not hide a valid match.
+        left_groups, right_groups = (
+            df.groupby(
+                [df[col] for col in on_attribute], sort=False, observed=True
+            ).indices
+            for df in (left_df, right_df)
+        )
+        left_parts = [np.empty(0, dtype=np.intp)]
+        right_parts = [np.empty(0, dtype=np.intp)]
+        dist_parts = [np.empty(0)]
+        for key, left_pos in left_groups.items():
+            right_pos = right_groups.get(key)
+            if right_pos is None:
+                continue
+            # Slice only the geometry arrays, regardless of the frame width.
+            (li, ri), dist = query(left[left_pos], right[right_pos])
+            left_parts.append(left_pos[li])
+            right_parts.append(right_pos[ri])
+            if return_distance:
+                dist_parts.append(dist)
 
+        l_idx = np.concatenate(left_parts)
+        r_idx = np.concatenate(right_parts)
+        distances = np.concatenate(dist_parts) if return_distance else None
+    else:
+        (l_idx, r_idx), distances = query(left, right)
+
+    # Restore positional order after grouping or reversing the query.
+    if on_attribute or how == "right":
+        order = np.argsort(l_idx, kind="stable")
+        l_idx, r_idx = l_idx[order], r_idx[order]
+        if distances is not None:
+            distances = distances[order]
     return (l_idx, r_idx), distances
 
 
@@ -595,6 +607,7 @@ def sjoin_nearest(
     rsuffix: str = "right",
     distance_col: str | None = None,
     exclusive: bool = False,
+    on_attribute: str | list | tuple | None = None,
 ) -> GeoDataFrame:
     """Spatial join of two GeoDataFrames based on the distance between their geometries.
 
@@ -632,9 +645,14 @@ def sjoin_nearest(
     distance_col : string, default None
         If set, save the distances computed between matching geometries under a
         column of this name in the joined GeoDataFrame.
+        Must differ from the column names in ``on_attribute``.
     exclusive : bool, default False
         If True, the nearest geometries that are equal to the input geometry
         will not be returned, default False.
+    on_attribute : string, list or tuple, optional
+        Column names shared by both frames. Restrict the search to
+        geometries with matching values in all these columns before
+        finding the nearest neighbors. Missing values do not match.
 
     Examples
     --------
@@ -709,10 +727,21 @@ chicago_w_groceries[chicago_w_groceries["community"] == "UPTOWN"]
     Every operation in GeoPandas is planar, i.e. the potential third
     dimension is not taken into account.
     """
-    _basic_checks(left_df, right_df, how, lsuffix, rsuffix)
+    on_attribute = _maybe_make_list(on_attribute)
+    _basic_checks(left_df, right_df, how, lsuffix, rsuffix, on_attribute=on_attribute)
 
     left_df.geometry.values.check_geographic_crs(stacklevel=1)
     right_df.geometry.values.check_geographic_crs(stacklevel=1)
+
+    if on_attribute:
+        if distance_col is not None and distance_col in on_attribute:
+            raise ValueError("distance_col must differ from the on_attribute columns")
+        # No tree query is made for disjoint groups, so validate the limit here.
+        if max_distance is not None:
+            if not np.isscalar(max_distance):
+                raise ValueError("max_distance parameter only accepts scalar values")
+            if max_distance <= 0:
+                raise ValueError("max_distance must be greater than 0")
 
     return_distance = distance_col is not None
 
@@ -723,7 +752,14 @@ chicago_w_groceries[chicago_w_groceries["community"] == "UPTOWN"]
         how,
         return_distance,
         exclusive,
+        on_attribute=on_attribute,
     )
+    if on_attribute:
+        # Retain the key on the preserved side, including unmatched rows.
+        if how == "right":
+            left_df = left_df.drop(columns=on_attribute)
+        else:
+            right_df = right_df.drop(columns=on_attribute)
     joined, distances = _frame_join(
         left_df,
         right_df,

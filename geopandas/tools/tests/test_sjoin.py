@@ -1347,3 +1347,74 @@ class TestNearest:
 
         if max_distance:
             assert result["dist"].max() <= max_distance
+
+    @pytest.mark.parametrize("how", ["inner", "left", "right"])
+    def test_nearest_by_attribute(self, how):
+        # The closest point is in the wrong group; both tied A points qualify.
+        query = GeoDataFrame(
+            {"zone": ["A", "B", "A", "C"]},
+            geometry=points_from_xy([0, 2, 5, 6], [0] * 4),
+            index=[8, 3, 8, 2],
+        )
+        tree = GeoDataFrame(
+            {"zone": ["B", "A", "A"]},
+            geometry=points_from_xy([1, 4, -4], [0] * 3),
+        )
+        left, right = (tree, query) if how == "right" else (query, tree)
+        joined = left.sjoin_nearest(
+            right, how=how, on_attribute="zone", distance_col="distance"
+        )
+        index_col = "index_left" if how == "right" else "index_right"
+
+        assert sorted(joined[index_col].iloc[:2]) == [1, 2]
+        assert joined[index_col].iloc[2:4].tolist() == [0, 1]
+        assert joined["distance"].iloc[:4].tolist() == [4, 4, 1, 1]
+        assert joined.index[:4].tolist() == [8, 8, 3, 8]
+        assert joined["zone"].iloc[:4].tolist() == ["A", "A", "B", "A"]
+        if how == "inner":
+            assert len(joined) == 4
+        else:
+            assert len(joined) == 5
+            assert joined["zone"].iloc[-1] == "C"
+            assert pd.isna(joined[index_col].iloc[-1])
+            assert pd.isna(joined["distance"].iloc[-1])
+
+    @pytest.mark.parametrize("max_distance, expected", [(None, [3]), (3, [])])
+    def test_nearest_multiple_attributes(self, max_distance, expected):
+        left = GeoDataFrame({"zone": ["A"], "year": [1]}, geometry=[Point(0, 0)])
+        right = GeoDataFrame(
+            {"zone": ["A", "B", "A", "A"], "year": [1, 1, 2, 1]},
+            geometry=points_from_xy([0, 1, 2, 4], [0] * 4),
+        )
+        joined = sjoin_nearest(
+            left,
+            right,
+            on_attribute=("zone", "year"),
+            exclusive=True,
+            max_distance=max_distance,
+        )
+        assert joined["index_right"].tolist() == expected
+
+    def test_nearest_disjoint_groups(self):
+        left = GeoDataFrame({"zone": ["A", None]}, geometry=[Point(0, 0)] * 2)
+        right = GeoDataFrame({"zone": ["B", None]}, geometry=[Point(0, 0)] * 2)
+        joined = left.sjoin_nearest(
+            right, how="left", on_attribute=["zone"], distance_col="distance"
+        )
+        assert_series_equal(joined["zone"], left["zone"])
+        assert joined[["index_right", "distance"]].isna().all().all()
+
+    def test_nearest_distance_overwrites_attribute(self):
+        left = GeoDataFrame({"zone": ["A"]}, geometry=[Point(0, 0)])
+        right = GeoDataFrame({"zone": ["A"]}, geometry=[Point(2, 0)])
+        with pytest.raises(ValueError, match="distance_col.*on_attribute"):
+            left.sjoin_nearest(right, on_attribute="zone", distance_col="zone")
+
+    @pytest.mark.parametrize("max_distance", [0, -1, [1]])
+    def test_nearest_disjoint_invalid_distance(self, max_distance):
+        left = GeoDataFrame({"zone": ["A"]}, geometry=[Point(0, 0)])
+        right = GeoDataFrame({"zone": ["B"]}, geometry=[Point(1, 0)])
+        with pytest.raises(ValueError, match="max_distance"):
+            left.sjoin_nearest(
+                right, on_attribute="zone", max_distance=max_distance
+            )

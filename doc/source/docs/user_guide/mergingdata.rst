@@ -152,8 +152,16 @@ Nearest joins
 
 Proximity-based joins can be done via :meth:`GeoDataFrame.sjoin_nearest`.
 
-:meth:`GeoDataFrame.sjoin_nearest` shares the ``how`` argument with :meth:`GeoDataFrame.sjoin`, and
-includes two additional arguments: ``max_distance`` and ``distance_col``.
+:meth:`GeoDataFrame.sjoin_nearest` shares the ``how`` and ``on_attribute``
+arguments with :meth:`GeoDataFrame.sjoin`.
+
+**on_attribute**
+
+To find the closest station in the same region as each settlement, use
+``settlements.sjoin_nearest(stations, on_attribute="region")``. The search only
+considers stations with a matching region. Filtering after the join can lose
+a valid match when the closest station is across a region boundary. Rows
+with a missing value in any of the specified columns do not match.
 
 **max_distance**
 
